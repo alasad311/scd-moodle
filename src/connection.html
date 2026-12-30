@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline';" />
+  <title>SCD Moodle</title>
+  <style>
+    /* NOTE: no `opacity` anywhere in this file (GPU crash bug, see toolbar.html). */
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      background: #f4f6fa;
+      color: #1a1a2e;
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      user-select: none;
+    }
+    main { max-width: 520px; text-align: center; }
+    h1 { font-size: 24px; font-weight: 600; margin-bottom: 12px; }
+    p { font-size: 15px; line-height: 1.6; color: #454a63; margin-bottom: 10px; }
+    .ar { font-size: 16px; }
+    #status { min-height: 24px; margin-top: 14px; font-size: 14px; color: #5b6180; }
+    #buttons { display: flex; gap: 10px; justify-content: center; flex-wrap: wrap; margin-top: 14px; }
+    button {
+      min-width: 150px;
+      padding: 10px 18px;
+      border: 1px solid #b9bfd3;
+      border-radius: 6px;
+      background: #ffffff;
+      color: #1a1a2e;
+      font: inherit;
+      font-size: 14px;
+      cursor: pointer;
+    }
+    button:hover { background: #eceff6; }
+    button.primary { background: #1f5fbf; border-color: #1f5fbf; color: #ffffff; }
+    button.primary:hover { background: #184d9c; }
+    button:disabled { background: #dfe3ec; border-color: #dfe3ec; color: #6a7089; cursor: default; }
+    button:focus-visible { outline: 3px solid #8ab4f0; outline-offset: 2px; }
+  </style>
+</head>
+<body>
+  <main role="alert">
+    <h1 id="title"></h1>
+    <p id="text"></p>
+    <p id="text-ar" class="ar" lang="ar" dir="rtl"></p>
+    <div id="status" aria-live="polite"></div>
+    <div id="buttons"></div>
+  </main>
+  <script>
+    const SCREENS = {
+      offline: {
+        title: 'Connection lost',
+        text: 'Keep this window open. When the connection is back, press Refresh or wait a few seconds and your page opens again. Then check your last answer.',
+        ar: 'انقطع الاتصال. أبقِ هذه النافذة مفتوحة. عند عودة الاتصال اضغط Refresh أو انتظر بضع ثوانٍ وستُفتح صفحتك من جديد، ثم تحقّق من إجابتك الأخيرة.',
+        buttons: [['retry', 'Refresh']],
+      },
+      kept: {
+        title: 'Connection lost',
+        text: 'Your page and your typed answers are still here. Do not close this window. This message goes away when the connection is back.',
+        ar: 'انقطع الاتصال. صفحتك وإجاباتك المكتوبة ما زالت موجودة. لا تُغلق هذه النافذة. ستختفي هذه الرسالة عند عودة الاتصال.',
+        buttons: [['retry', 'Refresh']],
+      },
+      slow: {
+        title: 'Moodle is taking a long time to answer',
+        text: 'Press Refresh to open your page again, or keep waiting. After refreshing, check your last answer.',
+        ar: 'يستغرق مودل وقتًا طويلًا للرد. اضغط Refresh لفتح صفحتك من جديد أو انتظر. بعد ذلك تحقّق من إجابتك الأخيرة.',
+        buttons: [['retry', 'Refresh'], ['wait', 'Keep waiting']],
+      },
+      'other-site': {
+        title: 'This page could not be opened',
+        text: 'The website did not answer. Press Refresh to try again, or go back to Moodle.',
+        ar: 'تعذّر فتح هذه الصفحة. اضغط Refresh للمحاولة مرة أخرى أو عُد إلى مودل.',
+        buttons: [['retry', 'Refresh'], ['back', 'Go back']],
+      },
+      hung: {
+        title: 'This page is not responding',
+        text: 'Press Refresh to open it again, or wait. If you refresh, answers that were not saved yet may be lost.',
+        ar: 'الصفحة لا تستجيب. اضغط Refresh لفتحها من جديد أو انتظر. عند التحديث قد تُفقد الإجابات التي لم تُحفظ بعد.',
+        buttons: [['retry', 'Refresh'], ['wait', 'Wait']],
+      },
+      crashed: {
+        title: 'This page stopped working',
+        text: 'Press Refresh to continue where you were. Then check your last answer.',
+        ar: 'توقفت الصفحة عن العمل. اضغط Refresh للمتابعة، ثم تحقّق من إجابتك الأخيرة.',
+        buttons: [['retry', 'Refresh']],
+      },
+    };
+    const $ = (id) => document.getElementById(id);
+    let shownMode = null;
+
+    function render(screen) {
+      const name = screen && (screen.kept ? 'kept' : screen.mode);
+      const s = SCREENS[name];
+      if (!s) { shownMode = null; return; }
+      if (shownMode !== name) {
+        shownMode = name;
+        $('title').textContent = s.title;
+        $('text').textContent = s.text;
+        $('text-ar').textContent = s.ar;
+        $('buttons').replaceChildren(...s.buttons
+          .filter(([name]) => name !== 'back' || screen.canGoBack)
+          .map(([name, label], i) => {
+            const b = document.createElement('button');
+            b.textContent = label;
+            b.dataset.action = name;
+            if (i === 0) b.className = 'primary';
+            b.addEventListener('click', () => window.connectionAPI.action(name));
+            return b;
+          }));
+      }
+      if (screen.mode === 'offline') {
+        $('status').textContent = screen.checking ? 'Checking the connection…' : 'Still no connection. Checking again in a few seconds.';
+        $('buttons').firstChild.disabled = !!screen.checking;
+      } else {
+        $('status').textContent = '';
+      }
+    }
+
+    window.connectionAPI.onScreen(render);
+    window.connectionAPI.getScreen().then(render);
+  </script>
+</body>
+</html>

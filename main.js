@@ -1,6 +1,7 @@
 const { app, BrowserWindow, BrowserView, ipcMain, Menu, shell, dialog } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const { setupConnectionHandling } = require('./src/connection');
 
 // Squirrel.Windows runs the app with --squirrel-* flags during install/update/
 // uninstall (to create/remove shortcuts). Quit immediately in that case.
@@ -12,7 +13,11 @@ if (require('electron-squirrel-startup')) {
 // On some Windows GPU drivers Chromium 118's D3D11 backend crashes the GPU
 // process as soon as a page uses CSS opacity. After 3 crashes Chromium drops
 // to software rendering and Moodle becomes very slow. If we see a GPU crash,
-// remember it and relaunch once using the OpenGL backend, which works there.
+// remember it and use the OpenGL backend, which works there, from the next start.
+// We relaunch right away only while the first page is still open. Later the
+// student may be in an exam, and a relaunch wipes the session (logs them out),
+// so the app carries on, slower, until they close it themselves.
+let pagesOpened = 0;
 const GPU_FALLBACK_FLAG = path.join(app.getPath('userData'), 'gpu-fallback-gl');
 const usingGpuFallback = fs.existsSync(GPU_FALLBACK_FLAG);
 if (usingGpuFallback) {
@@ -24,6 +29,7 @@ app.on('child-process-gone', (_event, details) => {
   try {
     fs.mkdirSync(path.dirname(GPU_FALLBACK_FLAG), { recursive: true });
     fs.writeFileSync(GPU_FALLBACK_FLAG, `${details.reason} ${details.exitCode}\n`);
+    if (pagesOpened > 1) return;
     app.relaunch();
     app.exit(0);
   } catch (_) {
@@ -44,6 +50,7 @@ const SEB_SCHEMES = ['seb:', 'sebs:'];
 let mainWindow = null;
 let toolbarView = null;
 let moodleView = null;
+let connection = null; // network loss / hang / crash handling, see src/connection.js
 
 // ── Session partition (non-persistent = incognito) ────────────────────────────
 function getIncognitoSession() {
@@ -97,6 +104,9 @@ function setUpdateState(next) {
   updateState = next;
   if (toolbarView && !toolbarView.webContents.isDestroyed()) {
     toolbarView.webContents.send('update-state', updateState);
+  }
+  if (aboutWindow && !aboutWindow.isDestroyed()) {
+    aboutWindow.webContents.send('about-info', aboutInfo());
   }
   if (manualCheckPending && ['none', 'error', 'ready', 'available', 'downloading'].includes(next.state)) {
     manualCheckPending = false;
@@ -261,31 +271,79 @@ function manualCheckForUpdates() {
   checkForUpdates();
 }
 
-function showAbout() {
-  const { nativeImage } = require('electron');
-  dialog.showMessageBox(mainWindow, {
-    type: 'none',
-    icon: nativeImage.createFromPath(path.join(__dirname, 'assets', 'icon.png')).resize({ width: 64, height: 64 }),
-    title: 'About SCD Moodle',
-    message: `SCD Moodle  v${app.getVersion()}`,
-    detail:
-      `${updateStatusText()}\n\n` +
-      `Electron ${process.versions.electron} · Chromium ${process.versions.chrome}\n` +
-      `${usingGpuFallback ? 'Graphics: OpenGL compatibility mode\n' : ''}` +
-      `github.com/${REPO}`,
-    buttons: ['OK', 'Check for Updates'],
-    defaultId: 0,
-    cancelId: 0,
-  }).then(({ response }) => { if (response === 1) manualCheckForUpdates(); });
+let aboutWindow = null;
+
+function aboutInfo() {
+  const { state, percent } = updateState;
+  let status = '';
+  if (state === 'checking') status = 'Checking for updates…';
+  else if (state === 'downloading') status = `Downloading an update…${typeof percent === 'number' ? ` ${percent}%` : ''}`;
+  else if (state === 'ready') status = `${updateState.version ? `Version ${updateState.version}` : 'An update'} is ready to install.`;
+  else if (state === 'available') status = `Version ${updateState.version} is available.`;
+  else if (state === 'none') status = 'You have the latest version.';
+  else if (state === 'error') status = 'Could not check for updates.';
+  else if (state === 'unsupported') status = 'Test version, updates are off.';
+  return { version: app.getVersion(), state, status };
 }
 
+function showAbout() {
+  if (aboutWindow && !aboutWindow.isDestroyed()) {
+    aboutWindow.focus();
+    return;
+  }
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  aboutWindow = new BrowserWindow({
+    parent: mainWindow,
+    modal: process.platform !== 'darwin', // a macOS modal is a sheet without a close button
+    width: 360,
+    height: 370,
+    useContentSize: true,
+    resizable: false,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    title: 'About SCD Moodle',
+    icon: path.join(__dirname, 'assets', process.platform === 'win32' ? 'icon.ico' : 'icon.png'),
+    backgroundColor: '#ffffff',
+    show: false,
+    webPreferences: {
+      preload: path.join(__dirname, 'src', 'about-preload.js'),
+      contextIsolation: true,
+      sandbox: true,
+      nodeIntegration: false,
+    },
+  });
+  if (process.platform !== 'darwin') aboutWindow.removeMenu();
+  aboutWindow.once('ready-to-show', () => {
+    const [x, y] = mainWindow.getPosition();
+    const [w, h] = mainWindow.getSize();
+    const [aw, ah] = aboutWindow.getSize();
+    aboutWindow.setPosition(Math.round(x + (w - aw) / 2), Math.round(y + (h - ah) / 2));
+    aboutWindow.show();
+  });
+  aboutWindow.on('closed', () => { aboutWindow = null; });
+  aboutWindow.loadFile(path.join(__dirname, 'src', 'about.html'));
+}
+
+ipcMain.handle('about:get-info', aboutInfo);
+ipcMain.on('about:update-action', () => {
+  if (updateState.state === 'ready' || updateState.state === 'available') installUpdate();
+  else if (updateState.state !== 'unsupported') checkForUpdates();
+});
+
 // ── Layout helper ─────────────────────────────────────────────────────────────
+function moodleBounds() {
+  const [width, height] = mainWindow.getContentSize();
+  return { x: 0, y: TOOLBAR_HEIGHT, width, height: height - TOOLBAR_HEIGHT };
+}
+
 function layout() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
-  const [width, height] = mainWindow.getContentSize();
+  const [width] = mainWindow.getContentSize();
 
   toolbarView.setBounds({ x: 0, y: 0, width, height: TOOLBAR_HEIGHT });
-  moodleView.setBounds({ x: 0, y: TOOLBAR_HEIGHT, width, height: height - TOOLBAR_HEIGHT });
+  moodleView.setBounds(moodleBounds());
+  if (connection) connection.layout();
 }
 
 // ── App ready ─────────────────────────────────────────────────────────────────
@@ -339,7 +397,13 @@ app.whenReady().then(() => {
     },
   });
   mainWindow.addBrowserView(moodleView);
-  moodleView.webContents.loadURL(MOODLE_URL);
+  connection = setupConnectionHandling({
+    mainWindow,
+    view: moodleView,
+    homeUrl: MOODLE_URL,
+    getBounds: moodleBounds,
+  });
+  moodleView.webContents.loadURL(MOODLE_URL).catch(() => {}); // failures: src/connection.js
 
   // Initial layout
   layout();
@@ -350,7 +414,7 @@ app.whenReady().then(() => {
     if (isSebUrl(url)) {
       launchSeb(url);
     } else {
-      moodleView.webContents.loadURL(url);
+      moodleView.webContents.loadURL(url).catch(() => {});
     }
     return { action: 'deny' };
   });
@@ -388,14 +452,13 @@ app.whenReady().then(() => {
     sendLoading(false);
     sendCanGoBack();
   });
+  moodleView.webContents.on('did-navigate', () => { pagesOpened += 1; });
   moodleView.webContents.on('did-navigate', sendCanGoBack);
   moodleView.webContents.on('did-navigate-in-page', sendCanGoBack);
 
   // ── IPC: toolbar buttons ──────────────────────────────────────────────────
   ipcMain.on('toolbar:refresh', () => {
-    if (!moodleView.webContents.isDestroyed()) {
-      moodleView.webContents.reload();
-    }
+    connection.reload();
   });
 
   ipcMain.on('toolbar:go-back', () => {
@@ -454,18 +517,14 @@ function buildMenu() {
           label: 'Reload',
           accelerator: isMac ? 'Cmd+R' : 'F5',
           click() {
-            if (moodleView && !moodleView.webContents.isDestroyed()) {
-              moodleView.webContents.reload();
-            }
+            if (connection) connection.reload();
           },
         },
         {
           label: 'Hard Reload',
           accelerator: isMac ? 'Cmd+Shift+R' : 'Ctrl+Shift+R',
           click() {
-            if (moodleView && !moodleView.webContents.isDestroyed()) {
-              moodleView.webContents.reloadIgnoringCache();
-            }
+            if (connection) connection.reload({ ignoreCache: true });
           },
         },
         { type: 'separator' },
